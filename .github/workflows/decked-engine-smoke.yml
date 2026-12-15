@@ -1,0 +1,84 @@
+name: Decked browser engine smoke (QA only)
+
+'on':
+  push:
+    branches: ['qa/engine-smoke']
+
+permissions: {}
+
+concurrency:
+  group: decked-engine-smoke-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  engine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        engine: [chromium, firefox, webkit]
+    steps:
+      - name: Install one pinned Playwright engine and verify offline browser profiles
+        shell: bash
+        env:
+          ENGINE: ${{ matrix.engine }}
+          PLAYWRIGHT_VERSION: '1.66.0'
+        run: |
+          set -euo pipefail
+          case "$ENGINE" in chromium|firefox|webkit) ;; *) exit 2 ;; esac
+          scratch="$(mktemp -d "$RUNNER_TEMP/decked-browser.XXXXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          cd "$scratch"
+          export PLAYWRIGHT_BROWSERS_PATH="$scratch/browsers"
+          node --version
+          npm install --ignore-scripts --omit=optional --no-audit --no-fund --no-package-lock "playwright@$PLAYWRIGHT_VERSION"
+          ./node_modules/.bin/playwright install --with-deps "$ENGINE"
+          node --input-type=commonjs <<'NODE'
+          const assert = require('node:assert/strict');
+          const playwright = require('playwright');
+          for (const packageName of ['playwright', 'playwright-core']) {
+            assert.equal(require(packageName + '/package.json').version, process.env.PLAYWRIGHT_VERSION);
+          }
+          const profiles = {
+            chromium: [
+              ['desktop', 'Desktop Chrome'],
+              ['mobile', 'Pixel 5'],
+              ['tablet-viewport', 'Pixel 5', { width: 820, height: 1180 }],
+            ],
+            firefox: [['desktop', 'Desktop Firefox']],
+            webkit: [['desktop', 'Desktop Safari'], ['mobile', 'iPhone 12'], ['tablet', 'iPad Mini']],
+          };
+          async function main() {
+            const engine = process.env.ENGINE;
+            assert.ok(Object.hasOwn(profiles, engine));
+            const browser = await playwright[engine].launch();
+            try {
+              for (const [profile, preset, viewport] of profiles[engine]) {
+                assert.ok(playwright.devices[preset], 'Missing preset ' + preset);
+                const { defaultBrowserType, ...settings } = playwright.devices[preset];
+                if (viewport) Object.assign(settings, { viewport, screen: viewport });
+                const context = await browser.newContext({ ...settings, offline: true, serviceWorkers: 'block' });
+                try {
+                  await context.route('**/*', route => route.abort());
+                  await context.routeWebSocket('**/*', socket => socket.close());
+                  const page = await context.newPage();
+                  await page.setContent('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><h1>Decked QA engine fixture</h1>');
+                  assert.equal(await page.getByRole('heading').textContent(), 'Decked QA engine fixture');
+                  const actual = await page.evaluate(() => ({
+                    viewport: { width: innerWidth, height: innerHeight },
+                    touch: navigator.maxTouchPoints > 0,
+                  }));
+                  assert.deepEqual(actual, { viewport: settings.viewport, touch: Boolean(settings.hasTouch) });
+                  console.log(JSON.stringify({ profile, engine, version: browser.version(), ...actual, product: 'not loaded', backend: 'none' }));
+                } finally {
+                  await context.close();
+                }
+              }
+            } finally {
+              await browser.close();
+            }
+          }
+          main().catch(error => { console.error(error); process.exitCode = 1; });
+          NODE
