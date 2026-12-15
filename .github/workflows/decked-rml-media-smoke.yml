@@ -1,0 +1,146 @@
+name: QA synthetic reciprocal media
+on:
+  push:
+    branches: ['qa/rml-media-pilot']
+permissions:
+  contents: read
+concurrency:
+  group: qa-synthetic-reciprocal-media
+  cancel-in-progress: false
+jobs:
+  chromium-loopback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    defaults:
+      run:
+        working-directory: ${{ runner.temp }}
+    steps:
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
+        with:
+          node-version: '22'
+      - name: Install exact QA browser tooling
+        run: |
+          npm install --no-audit --no-fund --ignore-scripts --save-exact playwright@1.66.0
+          npx --no-install playwright install --with-deps chromium
+      - name: Real Chromium synthetic media transport on loopback
+        run: |
+          cat > rml-media-probe.mjs <<'JS'
+          import assert from 'node:assert/strict';
+          import http from 'node:http';
+          import { setTimeout as delay } from 'node:timers/promises';
+          import { chromium } from 'playwright';
+
+          const server = http.createServer((req, res) => {
+            if (req.url !== '/') { res.writeHead(404); return res.end(); }
+            res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store', 'content-security-policy': "default-src 'none'" });
+            res.end('<!doctype html><title>Synthetic media QA</title>');
+          });
+          const contexts = [];
+          const pages = [];
+          let chrome, denied = 0, stage = 'server', closeReceipt;
+          try {
+            await new Promise((ok, fail) => server.once('error', fail).listen(0, '127.0.0.1', ok));
+            const url = 'http://127.0.0.1:' + server.address().port + '/';
+            stage = 'launch';
+            chrome = await chromium.launch({ args: ['--use-fake-device-for-media-stream'] });
+            for (const permission of ['camera', 'microphone', null]) {
+              stage = 'capture-' + (permission ?? 'spectator');
+              const ctx = await chrome.newContext({ serviceWorkers: 'block' });
+              contexts.push(ctx);
+              if (permission) await ctx.grantPermissions([permission], { origin: url });
+              await ctx.route('**/*', r => r.request().url() === url ? r.continue() : (++denied, r.abort()));
+              await ctx.routeWebSocket('**/*', ws => { ++denied; ws.close({code:1008, reason:'no signalling socket'}); });
+              const page = await ctx.newPage();
+              pages.push(page);
+              await page.goto(url);
+              if (!permission) continue;
+              const kind = await page.evaluate(async perm => {
+                if ((await navigator.permissions.query({name:perm})).state !== 'granted') throw Error('permission not granted');
+                const media = await navigator.mediaDevices.getUserMedia({video:perm==='camera', audio:perm==='microphone'});
+                const peer = new RTCPeerConnection({iceServers:[]});
+                const received = [];
+                peer.addEventListener('track', e => received.push(e.track));
+                for (const t of media.getTracks()) peer.addTrack(t, media);
+                if (perm === 'camera') peer.addTransceiver('audio', {direction:'recvonly'});
+                globalThis.fixture = {media, peer, received};
+                if (media.getTracks().some(t => t.readyState !== 'live')) throw Error('capture did not start');
+                return media.getTracks().map(t => t.kind);
+              }, permission);
+              assert.deepEqual(kind, [permission === 'camera' ? 'video' : 'audio']);
+            }
+            const [speaker, guesser, spectator] = pages;
+            stage = 'negotiate';
+            function gather({type, remote}) {
+              return (async () => {
+                const p = fixture.peer;
+                if (remote) await p.setRemoteDescription(remote);
+                await p.setLocalDescription(type === 'offer' ? await p.createOffer() : await p.createAnswer());
+                if (p.iceGatheringState !== 'complete') await new Promise((ok, fail) => {
+                  const finish = error => {clearTimeout(t); p.removeEventListener('icegatheringstatechange', check); error ? fail(error) : ok();};
+                  const check = () => { if (p.iceGatheringState === 'complete') finish(); };
+                  const t = setTimeout(() => finish(Error('ICE gathering timeout')), 10000);
+                  p.addEventListener('icegatheringstatechange', check); check();
+                });
+                const sdp = p.localDescription.toJSON();
+                const lines = sdp.sdp.split('\n').filter(l=>l.startsWith('a=candidate:'));
+                if (!lines.length || lines.some(l=>!/ typ host(?:\s|$)/.test(l)) || p.getConfiguration().iceServers.length) throw Error('host-only ICE required');
+                return sdp;
+              })();
+            }
+            const offer = await speaker.evaluate(gather, {type:'offer'});
+            const answer = await guesser.evaluate(gather, {type:'answer', remote:offer});
+            await speaker.evaluate(d => fixture.peer.setRemoteDescription(d), answer);
+            await Promise.all([speaker,guesser].map(p=>p.waitForFunction(()=>fixture.peer.connectionState === 'connected', null, {timeout:15000})));
+
+            stage = 'reciprocal-transport';
+            const sample = kind => (async () => {
+              const stats = await fixture.peer.getStats();
+              const tracks = fixture.received.map(t=>[t.kind,t.readyState]);
+              const [remote] = tracks;
+              if (tracks.length !== 1 || remote[0] !== kind || remote[1] !== 'live') return null;
+              const rows = [...stats.values()].filter(r => {
+                if (r.type !== 'inbound-rtp' || (r.kind ?? r.mediaType) !== kind || r.isRemote) return false;
+                const mime = stats.get(r.codecId)?.mimeType ?? '';
+                return !/\/(?:rtx|red|ulpfec|flexfec(?:-03)?|cn|telephone-event)$/i.test(mime);
+              });
+              return rows.map(r=>[r.id, r.bytesReceived ?? 0, r.packetsReceived ?? 0, r.framesDecoded ?? 0]);
+            })();
+            async function flows(p, kind){
+              const cutoff = Date.now() + 12000;
+              let before;
+              while (Date.now() < cutoff) {
+                const now = await p.evaluate(sample, kind);
+                if (now?.length) {
+                  if (before?.some(a => now.some(b => b[0]===a[0] && b[1]>a[1] && b[2]>a[2] && (kind==='audio' || b[3]>a[3])))) return true;
+                  before ??= now;
+                }
+                await delay(450);
+              }
+              return false;
+            }
+            const [audio, video] = await Promise.all([flows(speaker,'audio'), flows(guesser,'video')]);
+            assert.ok(audio && video, 'no advancing inbound audio/video or decoded video');
+            assert.equal(await spectator.evaluate(() => !globalThis.fixture), true);
+
+            stage = 'stop-and-teardown';
+            const stopped = await Promise.all([speaker,guesser].map(p=>p.evaluate(()=>{
+              for (const t of fixture.media.getTracks()) t.stop();
+              fixture.peer.close();
+              return fixture.media.getTracks().every(t=>t.readyState==='ended') && fixture.peer.connectionState==='closed';
+            })));
+            assert.deepEqual(stopped, [true,true]);
+            await Promise.all(contexts.map(ctx=>ctx.close()));
+            closeReceipt = pages.every(p=>p.isClosed());
+            assert.ok(closeReceipt);
+            assert.equal(denied, 0);
+            console.log(JSON.stringify({scope:'Chromium synthetic standalone; not Decked gameplay, signalling, or physical devices',speakerCamera:true,guesserMic:true,inboundAudioAdvanced:audio,inboundVideoDecodedAdvanced:video,negativeControlNoPeer:true,hostOnlyIce:true,captureStopped:true,peersClosed:true,pagesClosed:closeReceipt,unexpectedPageRequests:denied}));
+          } catch (err) {
+            console.error('Synthetic media check failed at ' + stage + ' (' + (err?.name ?? 'Error') + ')');
+            process.exitCode = 1;
+          } finally {
+            await Promise.allSettled(contexts.map(ctx=>ctx.close()));
+            await chrome?.close();
+            if (server.listening) await new Promise(ok=>server.close(ok));
+          }
+          JS
+          node rml-media-probe.mjs
