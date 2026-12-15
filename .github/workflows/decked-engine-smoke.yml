@@ -54,31 +54,52 @@ jobs:
             const engine = process.env.ENGINE;
             assert.ok(Object.hasOwn(profiles, engine));
             const browser = await playwright[engine].launch();
+            const failures = [];
             try {
               for (const [profile, preset, viewport] of profiles[engine]) {
                 assert.ok(playwright.devices[preset], 'Missing preset ' + preset);
                 const { defaultBrowserType, ...settings } = playwright.devices[preset];
                 if (viewport) Object.assign(settings, { viewport, screen: viewport });
-                const context = await browser.newContext({ ...settings, offline: true, serviceWorkers: 'block' });
+                let context;
                 try {
+                  context = await browser.newContext({ ...settings, offline: true, serviceWorkers: 'block' });
                   await context.route('**/*', route => route.abort());
                   await context.routeWebSocket('**/*', socket => socket.close());
                   const page = await context.newPage();
-                  await page.setContent('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><h1>Decked QA engine fixture</h1>');
+                  await page.setContent('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><h1>Decked QA engine fixture</h1><button>Touch test</button><output></output>');
                   assert.equal(await page.getByRole('heading').textContent(), 'Decked QA engine fixture');
                   const actual = await page.evaluate(() => ({
                     viewport: { width: innerWidth, height: innerHeight },
-                    touch: navigator.maxTouchPoints > 0,
+                    maxTouchPoints: navigator.maxTouchPoints ?? null,
                   }));
-                  assert.deepEqual(actual, { viewport: settings.viewport, touch: Boolean(settings.hasTouch) });
-                  console.log(JSON.stringify({ profile, engine, version: browser.version(), ...actual, product: 'not loaded', backend: 'none' }));
+                  assert.deepEqual(actual.viewport, settings.viewport);
+                  let touchEvents = null;
+                  if (settings.hasTouch) {
+                    const button = page.getByRole('button', { name: 'Touch test' });
+                    await button.evaluate(element => {
+                      const output = document.querySelector('output');
+                      for (const type of ['touchstart', 'touchend']) {
+                        element.addEventListener(type, event => {
+                          output.textContent += (output.textContent ? ',' : '') + event.type + ':' + event.isTrusted;
+                        });
+                      }
+                    });
+                    await button.tap({ timeout: 5000 });
+                    touchEvents = await page.locator('output').textContent();
+                    assert.equal(touchEvents, 'touchstart:true,touchend:true');
+                  }
+                  console.log(JSON.stringify({ passed: true, profile, engine, version: browser.version(), ...actual, touchEvents, product: 'not loaded', backend: 'none' }));
+                } catch (error) {
+                  failures.push(new Error(profile + ': ' + error.message));
+                  console.error(JSON.stringify({ passed: false, profile, engine, error: error.message }));
                 } finally {
-                  await context.close();
+                  if (context) await context.close().catch(error => failures.push(new Error(profile + ' context cleanup: ' + error.message)));
                 }
               }
             } finally {
               await browser.close();
             }
+            if (failures.length) throw new AggregateError(failures, 'Browser profile verification failed');
           }
           main().catch(error => { console.error(error); process.exitCode = 1; });
           NODE
