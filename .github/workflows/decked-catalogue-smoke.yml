@@ -126,8 +126,8 @@ jobs:
                   assert.ok((await page.goto(origin + '/games', { waitUntil: 'domcontentloaded' })).ok());
                   await page.getByRole('button', { name: 'Play Charades', exact: true }).click();
                   phase = 'mode-chooser';
-                  await page.getByRole('button', { name: /play together/i }).waitFor({ state: 'visible' });
-                  await page.getByRole('button', { name: /pass & play/i }).click();
+                  await page.getByRole('button', { name: /^play together create or join/i }).waitFor({ state: 'visible' });
+                  await page.getByRole('button', { name: /^pass & play play together on/i }).click();
                   phase = 'pass-and-play-setup';
                   await page.getByText('Add at least 4 players to continue').waitFor({ state: 'visible' });
                   for (const name of ['QA Ada', 'QA Bola', 'QA Chidi', 'QA Dami']) {
