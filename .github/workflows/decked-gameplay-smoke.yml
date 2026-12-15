@@ -1,0 +1,202 @@
+name: Decked public-pin gameplay smoke (QA only)
+
+'on':
+  push:
+    branches: ['qa/gameplay-smoke']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: decked-gameplay-smoke-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PUBLIC_SOURCE_SHA: '05b2711c46911d140727b8e7e5db45ef28f2046f'
+  PLAYWRIGHT_VERSION: '1.66.0'
+
+jobs:
+  product-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        engine: [chromium, firefox, webkit]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: '05b2711c46911d140727b8e7e5db45ef28f2046f'
+          persist-credentials: false
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Verify and build exact public source
+        shell: bash
+        env:
+          VITE_ANALYTICS_ENABLED: 'false'
+          VITE_SUPABASE_URL: 'http://127.0.0.1:9'
+          VITE_SUPABASE_PUBLISHABLE_KEY: 'synthetic-no-backend-qa'
+          VITE_APP_VERSION: '05b2711c46911d140727b8e7e5db45ef28f2046f'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify 'HEAD^{commit}')" = "$PUBLIC_SOURCE_SHA"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test "$GITHUB_REF" = 'refs/heads/qa/gameplay-smoke'
+          case "$GITHUB_SHA" in *[!0-9a-f]*) exit 2 ;; esac
+          test "${#GITHUB_SHA}" -eq 40
+          printf 'publicSourceSha=%s workflowEventSha=%s\n' "$PUBLIC_SOURCE_SHA" "$GITHUB_SHA"
+          npm ci --no-audit --no-fund
+          npm run build
+          test -f dist/index.html
+          release_digest="$(find dist -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
+          echo "candidateManifestSha256=$release_digest"
+          echo "RELEASE_DIGEST=$release_digest" >> "$GITHUB_ENV"
+      - name: Run isolated We Just Met completion replay and exit
+        shell: bash
+        env:
+          ENGINE: ${{ matrix.engine }}
+        run: |
+          set -euo pipefail
+          case "$ENGINE" in chromium|firefox|webkit) ;; *) exit 2 ;; esac
+          scratch="$(mktemp -d "$RUNNER_TEMP/decked-gameplay.XXXXXXXX")"
+          pid=''
+          cleanup() {
+            if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+            rm -rf -- "$scratch"
+          }
+          trap cleanup EXIT
+          export PLAYWRIGHT_BROWSERS_PATH="$scratch/browsers"
+          npm --prefix "$scratch" install --ignore-scripts --omit=optional --no-audit --no-fund --no-package-lock "playwright@$PLAYWRIGHT_VERSION"
+          "$scratch/node_modules/.bin/playwright" install --with-deps "$ENGINE"
+          node node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port 4173 --strictPort >"$scratch/vite.log" 2>&1 &
+          pid=$!
+          ready=false
+          for i in {1..20}; do
+            kill -0 "$pid"
+            if curl --noproxy '*' -fsS http://127.0.0.1:4173/games > /dev/null; then ready=true; break; fi
+            sleep 1
+          done
+          test "$ready" = true
+          cd "$scratch"
+          node --input-type=commonjs <<'NODE'
+          const assert = require('node:assert/strict');
+          const playwright = require('playwright');
+          for (const name of ['playwright', 'playwright-core'])
+            assert.equal(require(name + '/package.json').version, process.env.PLAYWRIGHT_VERSION);
+          const origin = 'http://127.0.0.1:4173';
+          const profiles = {
+            chromium: [['desktop', 'Desktop Chrome'], ['mobile', 'Pixel 5'], ['tablet-viewport', 'Pixel 5', { width: 820, height: 1180 }]],
+            firefox: [['desktop', 'Desktop Firefox']],
+            webkit: [['desktop', 'Desktop Safari'], ['mobile', 'iPhone 12'], ['tablet', 'iPad Mini']],
+          };
+          async function main() {
+            const engine = process.env.ENGINE;
+            assert.ok(Object.hasOwn(profiles, engine));
+            assert.match(process.env.PUBLIC_SOURCE_SHA, /^[0-9a-f]{40}$/);
+            assert.match(process.env.RELEASE_DIGEST, /^[0-9a-f]{64}$/);
+            const browser = await playwright[engine].launch();
+            const failures = [];
+            try {
+              for (const [profile, preset, viewport] of profiles[engine]) {
+                let context;
+                let phase = 'setup';
+                try {
+                  assert.ok(playwright.devices[preset]);
+                  const { defaultBrowserType, ...settings } = playwright.devices[preset];
+                  if (viewport) Object.assign(settings, { viewport, screen: viewport });
+                  context = await browser.newContext({ ...settings, serviceWorkers: 'block' });
+                  let blocked = 0;
+                  await context.route('**/*', route => {
+                    const req = route.request();
+                    const url = new URL(req.url());
+                    if (url.origin === origin && ['GET', 'HEAD'].includes(req.method()) && !/^\/api(?:\/|$)/i.test(url.pathname)) return route.continue();
+                    blocked++;
+                    return route.abort();
+                  });
+                  await context.routeWebSocket('**/*', socket => { blocked++; return socket.close(); });
+                  const page = await context.newPage();
+                  page.setDefaultTimeout(8000);
+                  page.setDefaultNavigationTimeout(10000);
+                  const errors = [];
+                  page.on('pageerror', error => errors.push(error.message));
+                  const began = performance.now();
+                  const timings = {};
+                  const mark = name => { timings[name] = Math.round(performance.now() - began); };
+                  const button = name => page.getByRole('button', { name, exact: true });
+                  const card = n => page.getByText('CARD ' + n + ' OF 2', { exact: true });
+                  const done = () => page.getByRole('heading', { name: 'YOU’RE DECKED', exact: true }).waitFor();
+                  async function startDeck() {
+                    await page.getByRole('heading', { name: 'WHAT DO YOU WANT TO TALK ABOUT?', exact: true }).waitFor();
+                    await button('NEXT').click();
+                    const count = page.getByRole('spinbutton', { name: 'Number of cards' });
+                    await count.fill('2');
+                    assert.equal(await count.inputValue(), '2');
+                    await button('NEXT').click();
+                    await button('SKIP').click();
+                    await card(1).waitFor();
+                  }
+                  phase = 'catalogue';
+                  assert.ok((await page.goto(origin + '/games', { waitUntil: 'domcontentloaded' })).ok());
+                  await button('Play We Just Met').click();
+                  phase = 'mode';
+                  await button('PLAY TOGETHER').waitFor();
+                  await button('PASS & PLAY').click();
+                  phase = 'setup';
+                  for (const name of ['QA Ada', 'QA Bola']) {
+                    await page.getByRole('textbox', { name: 'Player name' }).fill(name);
+                    await button('Add player').click();
+                  }
+                  await page.getByRole('button', { name: /^next$/i }).click();
+                  await startDeck();
+                  mark('setupThroughFirstCardMs');
+                  phase = 'first-completion';
+                  await page.getByText("QA ADA'S QUESTION", { exact: true }).waitFor();
+                  await button('NEXT').click();
+                  await card(2).waitFor();
+                  await page.getByText("QA BOLA'S QUESTION", { exact: true }).waitFor();
+                  await button('SKIP').click();
+                  await done();
+                  const result = label => page.getByText(label, { exact: true }).locator('..').locator('strong').textContent();
+                  assert.equal(await result('ANSWERED'), '1');
+                  assert.equal(await result('SKIPPED'), '1');
+                  mark('firstCompletionMs');
+                  phase = 'replay';
+                  await button('PLAY AGAIN').click();
+                  await page.getByText('QA Ada', { exact: true }).waitFor();
+                  await page.getByText('QA Bola', { exact: true }).waitFor();
+                  await page.getByRole('button', { name: /^next$/i }).click();
+                  await startDeck();
+                  await page.getByText("QA ADA'S QUESTION", { exact: true }).waitFor();
+                  mark('replayFirstCardMs');
+                  phase = 'second-completion';
+                  await button('NEXT').click();
+                  await card(2).waitFor();
+                  await button('NEXT').click();
+                  await done();
+                  assert.equal(await result('ANSWERED'), '2');
+                  assert.equal(await result('SKIPPED'), '0');
+                  mark('secondCompletionMs');
+                  phase = 'exit';
+                  await button('BROWSE GAMES').click();
+                  await button('Play We Just Met').waitFor();
+                  assert.equal(new URL(page.url()).pathname, '/games');
+                  mark('exitMs');
+                  assert.deepEqual(errors, []);
+                  console.log(JSON.stringify({ passed: true, engine, profile, browser: browser.version(), blocked, phase, timings, retries: 0, sha: process.env.PUBLIC_SOURCE_SHA, digest: process.env.RELEASE_DIGEST }));
+                } catch (error) {
+                  failures.push(new Error(profile + ' ' + phase + ': ' + error.message));
+                  console.error(JSON.stringify({ passed: false, engine, profile, phase, error: error.message }));
+                } finally {
+                  if (context) await context.close().catch(error => failures.push(error));
+                }
+              }
+            } finally {
+              await browser.close();
+            }
+            if (failures.length) throw new AggregateError(failures, 'Public-pin gameplay smoke failed');
+          }
+          main().catch(error => { console.error(error); process.exitCode = 1; });
+          NODE
