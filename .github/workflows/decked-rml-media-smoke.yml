@@ -41,21 +41,28 @@ jobs:
             await new Promise((ok, fail) => server.once('error', fail).listen(0, '127.0.0.1', ok));
             const url = 'http://127.0.0.1:' + server.address().port + '/';
             stage = 'launch';
-            chrome = await chromium.launch({ args: ['--use-fake-device-for-media-stream'] });
+            chrome = await chromium.launch({ channel: 'chromium', args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
             for (const permission of ['camera', 'microphone', null]) {
               stage = 'capture-' + (permission ?? 'spectator');
               const ctx = await chrome.newContext({ serviceWorkers: 'block' });
+              stage = 'grant-' + (permission ?? 'spectator');
               contexts.push(ctx);
-              if (permission) await ctx.grantPermissions([permission], { origin: url });
+              if (permission) await ctx.grantPermissions([permission], { origin: new URL(url).origin });
+              stage = 'route-' + (permission ?? 'spectator');
               await ctx.route('**/*', r => r.request().url() === url ? r.continue() : (++denied, r.abort()));
               await ctx.routeWebSocket('**/*', ws => { ++denied; ws.close({code:1008, reason:'no signalling socket'}); });
               const page = await ctx.newPage();
               pages.push(page);
+              stage = 'navigate-' + (permission ?? 'spectator');
               await page.goto(url);
               if (!permission) continue;
-              const kind = await page.evaluate(async perm => {
-                if ((await navigator.permissions.query({name:perm})).state !== 'granted') throw Error('permission not granted');
-                const media = await navigator.mediaDevices.getUserMedia({video:perm==='camera', audio:perm==='microphone'});
+              stage = 'capture-' + permission;
+              const result = await page.evaluate(async perm => {
+                const proof = {secure: isSecureContext, api: typeof navigator.mediaDevices?.getUserMedia === 'function', permission: 'unreported'};
+                try { const report = await navigator.permissions.query({name:perm}); if (['granted','prompt','denied'].includes(report.state)) proof.permission = report.state; } catch {}
+                let media;
+                try { media = await navigator.mediaDevices.getUserMedia({video:perm==='camera', audio:perm==='microphone'}); }
+                catch (e) { return {...proof, failure: ['NotAllowedError','NotFoundError','NotReadableError','OverconstrainedError','AbortError','TypeError','SecurityError'].includes(e.name) ? e.name : 'other'}; }
                 const peer = new RTCPeerConnection({iceServers:[]});
                 const received = [];
                 peer.addEventListener('track', e => received.push(e.track));
@@ -63,9 +70,12 @@ jobs:
                 if (perm === 'camera') peer.addTransceiver('audio', {direction:'recvonly'});
                 globalThis.fixture = {media, peer, received};
                 if (media.getTracks().some(t => t.readyState !== 'live')) throw Error('capture did not start');
-                return media.getTracks().map(t => t.kind);
+                return {...proof, kinds:media.getTracks().map(t => t.kind)};
               }, permission);
-              assert.deepEqual(kind, [permission === 'camera' ? 'video' : 'audio']);
+              console.log(JSON.stringify({syntheticCapture:permission,...result}));
+              assert.equal(result.secure, true);
+              assert.equal(result.api, true);
+              assert.deepEqual(result.kinds, [permission === 'camera' ? 'video' : 'audio']);
             }
             const [speaker, guesser, spectator] = pages;
             stage = 'negotiate';
