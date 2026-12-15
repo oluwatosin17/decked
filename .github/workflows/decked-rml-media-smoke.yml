@@ -1,5 +1,5 @@
 name: QA synthetic reciprocal media
-on:
+'on':
   push:
     branches: ['qa/rml-media-pilot']
 permissions:
@@ -11,19 +11,18 @@ jobs:
   chromium-loopback:
     runs-on: ubuntu-24.04
     timeout-minutes: 18
-    defaults:
-      run:
-        working-directory: ${{ runner.temp }}
     steps:
       - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
         with:
           node-version: '22'
       - name: Install exact QA browser tooling
         run: |
+          cd "$RUNNER_TEMP"
           npm install --no-audit --no-fund --ignore-scripts --save-exact playwright@1.66.0
           npx --no-install playwright install --with-deps chromium
       - name: Real Chromium synthetic media transport on loopback
         run: |
+          cd "$RUNNER_TEMP"
           cat > rml-media-probe.mjs <<'JS'
           import assert from 'node:assert/strict';
           import http from 'node:http';
