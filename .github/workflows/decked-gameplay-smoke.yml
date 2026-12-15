@@ -142,8 +142,8 @@ jobs:
                   assert.ok((await page.goto(origin + '/games', { waitUntil: 'domcontentloaded' })).ok());
                   await button('Play We Just Met').click();
                   phase = 'mode';
-                  await button('PLAY TOGETHER').waitFor();
-                  await button('PASS & PLAY').click();
+                  await page.getByRole('button', { name: /^play together create or join/i }).waitFor();
+                  await page.getByRole('button', { name: /^pass & play play together/i }).click();
                   phase = 'setup';
                   for (const name of ['QA Ada', 'QA Bola']) {
                     await page.getByRole('textbox', { name: 'Player name' }).fill(name);
