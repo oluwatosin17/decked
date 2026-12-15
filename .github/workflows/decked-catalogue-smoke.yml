@@ -134,7 +134,7 @@ jobs:
                     await page.getByRole('textbox', { name: 'Player name' }).fill(name);
                     await page.getByRole('button', { name: 'Add player', exact: true }).click();
                   }
-                  await page.getByRole('button', { name: 'Next', exact: true }).click();
+                  await page.getByRole('button', { name: 'NEXT', exact: true }).click();
                   await page.getByText('Create your teams').waitFor({ state: 'visible' });
                   assert.deepEqual(errors, []);
                   console.log(JSON.stringify({ passed: true, engine, profile, browser: browser.version(), blocked, phase, sha: process.env.PUBLIC_SOURCE_SHA, digest: process.env.RELEASE_DIGEST }));
